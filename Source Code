@@ -1,0 +1,236 @@
+import numpy as np
+import pandas as pd
+import tensorflow as tf
+from dataclasses import dataclass
+from sklearn.preprocessing import MinMaxScaler
+from keras import constraints
+from keras.layers import Input, LSTM, Dense, Dropout, Concatenate
+from keras.models import Model
+from keras.optimizers import Adam
+from keras.metrics import RootMeanSquaredError
+import matplotlib.pyplot as plt
+from numpy.fft import rfft
+import os
+from keras.callbacks import ModelCheckpoint
+
+
+class FourierEMAActivation(tf.keras.layers.Layer):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+
+        self.alpha = self.add_weight(
+            name="alpha",
+            shape=(1,),   
+            initializer=tf.constant_initializer(0.3),
+            trainable=True,
+            constraint=constraints.MinMaxNorm(0.01, 0.5)
+        )
+
+        self.freq = self.add_weight(
+            name="freq",
+            shape=(1,),   
+            initializer=tf.constant_initializer(1.0),
+            trainable=True
+        )
+
+    def call(self, x):
+        sin_part = tf.sin(self.freq * x)
+        cos_part = tf.cos(self.freq * x)
+        fourier = sin_part + cos_part
+        return self.alpha * fourier + (1.0 - self.alpha) * x
+
+@dataclass
+class Sample:
+    prod: np.ndarray
+    env: np.ndarray
+    fft: np.ndarray
+
+def make_sequences(samples, seq_len):
+    X, y = [], []
+    for i in range(len(samples) - seq_len):
+        seq_prod = np.array([s.prod for s in samples[i:i+seq_len]])
+        seq_env  = np.array([s.env  for s in samples[i:i+seq_len]])
+        seq_fft  = np.array([s.fft  for s in samples[i:i+seq_len]])
+        X.append(Sample(seq_prod, seq_env, seq_fft))
+        y.append(samples[i+seq_len].prod)
+    return X, np.array(y)
+
+class LearnableFourierEMA(tf.keras.layers.Layer):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.alpha = self.add_weight(
+            name="alpha",
+            shape=(),
+            initializer=tf.constant_initializer(0.3),
+            trainable=True,
+            constraint=constraints.MinMaxNorm(min_value=0.01, max_value=0.5)
+        )
+    def call(self, X):
+        smoothed = tf.TensorArray(tf.float32, size=tf.shape(X)[0])
+        smoothed = smoothed.write(0, X[0])
+        for t in tf.range(1, tf.shape(X)[0]):
+            smoothed = smoothed.write(
+                t, self.alpha * X[t] + (1.0 - self.alpha) * smoothed.read(t - 1)
+            )
+        return smoothed.stack()
+
+rice_url = "https://docs.google.com/spreadsheets/d/1q_UQsTzS66ys8qvq99aW3k1IVQLFfW6BQiZaJiMP1W8/export?format=csv&gid=567808227"
+df_rice = pd.read_csv(rice_url, skiprows=3)
+df_rice.columns = df_rice.columns.str.strip()
+total_production= pd.to_numeric(df_rice.iloc[53:484, 2], errors="coerce").dropna().values
+total_production = (total_production).reshape(-1,1)
+
+env_url = "https://docs.google.com/spreadsheets/d/1xKhJH7XqeAmgeuDdHREWtfgSl418rPxAzgmTETkSPMs/export?format=csv&gid=1837027796"
+df_env = pd.read_csv(env_url)
+df_env.columns = df_env.columns.str.strip()
+def clean(col): return pd.to_numeric(col, errors="coerce").values
+env_df = pd.DataFrame({
+    "rainfall": clean(df_env.iloc[2:433, 1]),
+    "max_temp": clean(df_env.iloc[2:433, 2]),
+    "mean_temp": clean(df_env.iloc[2:433, 3]),
+    "min_temp": clean(df_env.iloc[2:433, 4]),
+    "dewpoint": clean(df_env.iloc[2:433, 5]),
+}).dropna()
+
+env_scaler = MinMaxScaler()
+env_scaled = env_scaler.fit_transform(env_df.values)
+prod_scaler = MinMaxScaler()
+prod_scaled = prod_scaler.fit_transform(total_production)
+
+months_feature = np.array([i % 12 for i in range(len(total_production))])
+months_sin = np.sin(2 * np.pi * months_feature / 12).reshape(-1,1)
+months_cos = np.cos(2 * np.pi * months_feature / 12).reshape(-1,1)
+env_scaled = np.hstack([env_scaled, months_sin, months_cos])
+
+delta_prod = np.diff(np.vstack([np.zeros((1,1)), prod_scaled]), axis=0)
+env_scaled = np.hstack([env_scaled, delta_prod])
+
+SEQ_LENGTH = 13
+FFT_WINDOW = SEQ_LENGTH
+FFT_BINS = FFT_WINDOW // 2 + 1
+fft_features = []
+for i in range(len(total_production)):
+    start = max(0, i - FFT_WINDOW + 1)
+    window = total_production[start:i+1, 0]
+    if len(window) < FFT_WINDOW:
+        window = np.pad(window, (FFT_WINDOW - len(window),0))
+    fft_val = np.abs(rfft(window))[:FFT_BINS]
+    fft_features.append(fft_val)
+fft_features = np.array(fft_features)
+fft_features = LearnableFourierEMA()(tf.convert_to_tensor(fft_features)).numpy()
+
+samples = [Sample(prod_scaled[i], env_scaled[i], fft_features[i]) for i in range(len(total_production))]
+X_samples, y = make_sequences(samples, SEQ_LENGTH)
+X_prod = np.array([s.prod for s in X_samples])
+X_env  = np.array([s.env  for s in X_samples])
+X_fft  = np.array([s.fft  for s in X_samples])
+
+split = int(0.8 * len(y))
+X_prod_tr, X_prod_te = X_prod[:split], X_prod[split:]
+X_env_tr, X_env_te   = X_env[:split],  X_env[split:]
+X_fft_tr, X_fft_te   = X_fft[:split],  X_fft[split:]
+y_tr, y_te = y[:split], y[split:]
+
+prod_input = Input((SEQ_LENGTH,1))
+env_input  = Input((SEQ_LENGTH,X_env.shape[2]))
+fft_input  = Input((SEQ_LENGTH,X_fft.shape[2]))
+p = LSTM(32, return_sequences=True)(prod_input)
+p = LSTM(16)(p)
+e = LSTM(16)(env_input)
+f = LSTM(8)(fft_input)
+merged = Concatenate()([p,e,f])
+merged = Dense(64)(merged)
+merged = FourierEMAActivation()(merged)
+merged = Dropout(0.06)(merged)
+out = Dense(1)(merged)
+model = Model([prod_input,env_input,fft_input], out)
+model.compile(optimizer=Adam(1e-3), loss='mae', metrics=[RootMeanSquaredError()])
+model.summary()
+
+os.makedirs("checkpoints", exist_ok=True)
+
+checkpoint_path = "checkpoints/best_model.keras"
+
+checkpoint_cb = ModelCheckpoint(
+    filepath=checkpoint_path,
+    monitor="val_loss",
+    save_best_only=True,
+    save_weights_only=False,
+    mode="min",
+    verbose=1
+)
+
+model.fit(
+    [X_prod_tr, X_env_tr, X_fft_tr],
+    y_tr,
+    validation_data=([X_prod_te, X_env_te, X_fft_te], y_te),
+    epochs=200,
+    batch_size=42,
+    verbose=1,
+    callbacks=[checkpoint_cb]
+)
+
+model = tf.keras.models.load_model(
+    checkpoint_path,
+    custom_objects={
+        "FourierEMAActivation": FourierEMAActivation,
+        "LearnableFourierEMA": LearnableFourierEMA
+    }
+)
+
+num_months = 12
+last_seq_prod = X_prod_te[1]
+last_seq_env  = X_env_te[0]
+last_seq_fft  = X_fft_te[1]
+preds_2023 = []
+
+for i in range(num_months):
+    input_prod = last_seq_prod.reshape(1, SEQ_LENGTH,1)
+    input_env  = last_seq_env.reshape(1, SEQ_LENGTH, X_env.shape[2])
+    input_fft  = last_seq_fft.reshape(1, SEQ_LENGTH, X_fft.shape[2])
+    
+    pred = model.predict([input_prod,input_env,input_fft], verbose=0)[0,0]
+    preds_2023.append(pred)
+    
+    last_seq_prod = np.roll(last_seq_prod, -1)
+    last_seq_prod[-1] = pred
+    
+    last_seq_env = np.roll(last_seq_env, -1, axis=0)
+    if split + SEQ_LENGTH + i < len(env_scaled):
+        last_seq_env[-1,:] = env_scaled[split + SEQ_LENGTH + i]
+    else:
+        last_seq_env[-1,:] = last_seq_env[-2,:]
+    
+    last_seq_fft = np.roll(last_seq_fft, -1, axis=0)
+    last_seq_fft[-1,:] = last_seq_fft[-2,:]
+
+total_pred = prod_scaler.inverse_transform(np.array(preds_2023).reshape(-1,1))[:,0]
+total_pred = np.clip(total_pred, 0, None)
+actual_total = total_production[-num_months:,0]
+months = pd.date_range(start='2023-01-01', periods=num_months, freq='ME').strftime('%Y-%m')
+
+df_results = pd.DataFrame({
+    "Month": months,
+    "Actual Total": actual_total,
+    "Forecast Total": total_pred
+})
+df_results["Error"] = df_results["Actual Total"] - df_results["Forecast Total"]
+df_results["%Error"] = df_results["Error"] / df_results["Actual Total"] * 100
+df_rounded = df_results.copy()
+for col in df_rounded.columns:
+    if df_rounded[col].dtype.kind in 'fc':
+        df_rounded[col] = np.round(df_rounded[col],2)
+
+print("\n=== Monthly Total Palay Forecast vs Actual (2023) ===")
+print(df_rounded.to_string(index=False))
+
+plt.figure(figsize=(14,6))
+plt.plot(months, actual_total, 'bo-', label='Actual Total')
+plt.plot(months, total_pred, 'ro-', label='Forecast Total')
+plt.title("Monthly Total Palay Production Forecast (Curved/Recursive + Seasonal)")
+plt.ylabel("Production")
+plt.xticks(rotation=45)
+plt.legend()
+plt.grid(True)
+plt.tight_layout()
+plt.show()
